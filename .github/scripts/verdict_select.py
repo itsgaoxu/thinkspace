@@ -25,9 +25,21 @@ _STATE_PRIORITY = {
 }
 
 _SOURCE_PRIORITY = {
-    "pull_request_review": 2,
-    "issue_comment": 1,
+    "pull_request_review": 1,
     "pull_request_review_comment": 0,
+}
+
+_NO_VERDICT = {
+    "state": "pending",
+    "description": "No allowlisted review comment found for current head commit",
+}
+
+_ISSUE_COMMENT_IGNORED = {
+    "state": "pending",
+    "description": (
+        "Issue-comment verdicts are ignored; "
+        "submit the verdict as a formal PR review on the head commit"
+    ),
 }
 
 
@@ -57,14 +69,16 @@ def parse_timestamp(value: Any) -> datetime | None:
     return dt.astimezone(timezone.utc)
 
 
+def _last_line(body: str) -> str:
+    for line in reversed(re.split(r"\r?\n", body)):
+        if line.strip() != "":
+            return line
+    return ""
+
+
 def parse_verdict_body(body: str) -> dict[str, str]:
     """Evaluate the last non-empty line of a comment or review body."""
-    lines = re.split(r"\r?\n", body)
-    last_line = ""
-    for line in reversed(lines):
-        if line.strip() != "":
-            last_line = line
-            break
+    last_line = _last_line(body)
 
     if last_line == "VERDICT: PASS":
         return {"state": "success", "description": "Review verdict: PASS"}
@@ -111,49 +125,29 @@ def _valid_id(item: dict[str, Any]) -> int | None:
 def select_verdict(
     *,
     head_sha: str,
-    head_pushed_at: str | None,
     allowlist: Iterable[str],
     issue_comments: Iterable[dict[str, Any]] = (),
     reviews: Iterable[dict[str, Any]] = (),
     review_comments: Iterable[dict[str, Any]] = (),
 ) -> dict[str, str]:
-    """Select the authoritative review/verdict status for head_sha."""
+    """Select the authoritative review/verdict status for head_sha.
+
+    Only formal PR reviews and inline review comments carry a commit SHA, so
+    only they can prove a verdict applies to head_sha. Issue comments never
+    count; they only change the pending description to explain the rule.
+    """
     allowed = {
         entry.strip().lower()
         for entry in allowlist
         if isinstance(entry, str) and entry.strip()
     }
     if not head_sha or not allowed:
-        return {
-            "state": "pending",
-            "description": "No allowlisted review comment found for current head commit",
-        }
-
-    pushed_dt = parse_timestamp(head_pushed_at)
+        return _NO_VERDICT
 
     by_source: dict[str, list[_Candidate]] = {
-        "issue_comment": [],
         "pull_request_review": [],
         "pull_request_review_comment": [],
     }
-
-    # Issue comments have no commit_id; accept only if created strictly AFTER
-    # the GitHub server-side push time of head_sha (ignoring updated_at).
-    if pushed_dt is not None:
-        for comment in issue_comments:
-            if not isinstance(comment, dict):
-                continue
-            if _author_login(comment) not in allowed:
-                continue
-            body = _valid_body(comment)
-            item_id = _valid_id(comment)
-            created_dt = parse_timestamp(comment.get("created_at"))
-            if body is None or item_id is None or created_dt is None:
-                continue
-            if created_dt > pushed_dt:
-                by_source["issue_comment"].append(
-                    _Candidate("issue_comment", item_id, created_dt, body)
-                )
 
     # PR reviews must strictly match head_sha and must not be dismissed.
     for review in reviews:
@@ -202,10 +196,14 @@ def select_verdict(
             )
 
     if not per_source_latest:
-        return {
-            "state": "pending",
-            "description": "No allowlisted review comment found for current head commit",
-        }
+        for comment in issue_comments:
+            if (
+                isinstance(comment, dict)
+                and _author_login(comment) in allowed
+                and _VERDICT_PREFIX_RE.match(_last_line(_valid_body(comment) or ""))
+            ):
+                return _ISSUE_COMMENT_IGNORED
+        return _NO_VERDICT
 
     max_ts = max(c.timestamp for c in per_source_latest)
     tied = [c for c in per_source_latest if c.timestamp == max_ts]
@@ -234,7 +232,6 @@ def main() -> int:
     payload = json.load(sys.stdin)
     result = select_verdict(
         head_sha=payload.get("head_sha") or "",
-        head_pushed_at=payload.get("head_pushed_at"),
         allowlist=payload.get("allowlist") or [],
         issue_comments=payload.get("issue_comments") or [],
         reviews=payload.get("reviews") or [],

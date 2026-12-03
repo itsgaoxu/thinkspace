@@ -19,21 +19,20 @@ _SPEC.loader.exec_module(verdict_select)
 HEAD_SHA = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 OLD_SHA = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
 ALLOWLIST = ["cursor[bot]"]
+NO_VERDICT_DESCRIPTION = "No allowlisted review comment found for current head commit"
+ISSUE_COMMENT_IGNORED_DESCRIPTION = (
+    "Issue-comment verdicts are ignored; "
+    "submit the verdict as a formal PR review on the head commit"
+)
 
 
-def _issue_comment(
-    comment_id: int,
-    login: str,
-    body: str,
-    created_at: str,
-    updated_at: str | None = None,
-) -> dict:
+def _issue_comment(comment_id: int, login: str, body: str, created_at: str) -> dict:
     return {
         "id": comment_id,
         "user": {"login": login},
         "body": body,
         "created_at": created_at,
-        "updated_at": updated_at or created_at,
+        "updated_at": created_at,
     }
 
 
@@ -73,93 +72,160 @@ def _review_comment(
     }
 
 
+def _select(**kwargs) -> dict:
+    return verdict_select.select_verdict(head_sha=HEAD_SHA, allowlist=ALLOWLIST, **kwargs)
+
+
 class VerdictSelectTests(unittest.TestCase):
-    def test_stale_pass_after_new_push_is_ignored(self) -> None:
-        result = verdict_select.select_verdict(
-            head_sha=HEAD_SHA,
-            head_pushed_at="2026-12-03T10:00:00Z",
-            allowlist=ALLOWLIST,
-            issue_comments=[
-                _issue_comment(
-                    1,
-                    "cursor[bot]",
-                    "Looks good.\nVERDICT: PASS",
-                    created_at="2026-12-03T09:59:59Z",
-                )
-            ],
-        )
-        self.assertEqual(result["state"], "pending")
-
-    def test_issue_comment_at_exact_push_time_is_not_after_push(self) -> None:
-        result = verdict_select.select_verdict(
-            head_sha=HEAD_SHA,
-            head_pushed_at="2026-12-03T10:00:00Z",
-            allowlist=ALLOWLIST,
-            issue_comments=[
-                _issue_comment(
-                    1,
-                    "cursor[bot]",
-                    "VERDICT: PASS",
-                    created_at="2026-12-03T10:00:00Z",
-                )
-            ],
-        )
-        self.assertEqual(result["state"], "pending")
-
-    def test_fresh_issue_comment_after_push_sets_success(self) -> None:
-        result = verdict_select.select_verdict(
-            head_sha=HEAD_SHA,
-            head_pushed_at="2026-12-03T10:00:00Z",
-            allowlist=ALLOWLIST,
-            issue_comments=[
-                _issue_comment(
+    def test_pass_review_on_head_sets_success(self) -> None:
+        result = _select(
+            reviews=[
+                _review(
                     1,
                     "cursor[bot]",
                     "Reviewed.\n\nVERDICT: PASS\n",
-                    created_at="2026-12-03T10:00:01Z",
+                    "2026-12-03T10:05:00Z",
+                    HEAD_SHA,
+                )
+            ],
+        )
+        self.assertEqual(
+            result, {"state": "success", "description": "Review verdict: PASS"}
+        )
+
+    def test_trailing_blank_lines_still_use_last_non_empty_line(self) -> None:
+        result = _select(
+            reviews=[
+                _review(
+                    1,
+                    "cursor[bot]",
+                    "Reviewed.\nVERDICT: PASS\n\n   \n\t\n",
+                    "2026-12-03T10:05:00Z",
+                    HEAD_SHA,
+                )
+            ],
+        )
+        self.assertEqual(
+            result, {"state": "success", "description": "Review verdict: PASS"}
+        )
+
+    def test_fail_review_on_head_sets_failure(self) -> None:
+        result = _select(
+            reviews=[
+                _review(
+                    1,
+                    "cursor[bot]",
+                    "Found a regression.\nVERDICT: FAIL",
+                    "2026-12-03T10:05:00Z",
+                    HEAD_SHA,
+                    state="CHANGES_REQUESTED",
+                )
+            ],
+        )
+        self.assertEqual(
+            result, {"state": "failure", "description": "Review verdict: FAIL"}
+        )
+
+    def test_review_on_older_commit_is_ignored(self) -> None:
+        result = _select(
+            reviews=[
+                _review(1, "cursor[bot]", "VERDICT: PASS", "2026-12-03T10:05:00Z", OLD_SHA)
+            ],
+        )
+        self.assertEqual(result, {"state": "pending", "description": NO_VERDICT_DESCRIPTION})
+
+    def test_dismissed_review_is_ignored(self) -> None:
+        result = _select(
+            reviews=[
+                _review(
+                    5,
+                    "cursor[bot]",
+                    "VERDICT: PASS",
+                    "2026-12-03T10:05:00Z",
+                    HEAD_SHA,
+                    state="DISMISSED",
+                )
+            ],
+        )
+        self.assertEqual(result["state"], "pending")
+
+    def test_non_allowlisted_author_is_ignored(self) -> None:
+        only_unlisted = _select(
+            reviews=[
+                _review(1, "unlisted-user", "VERDICT: PASS", "2026-12-03T10:05:00Z", HEAD_SHA)
+            ],
+            review_comments=[
+                _review_comment(
+                    2,
+                    "attacker",
+                    "VERDICT: PASS",
+                    "2026-12-03T10:06:00Z",
+                    commit_id=HEAD_SHA,
+                    original_commit_id=HEAD_SHA,
+                )
+            ],
+        )
+        self.assertEqual(only_unlisted["state"], "pending")
+
+        unlisted_after_fail = _select(
+            reviews=[
+                _review(1, "cursor[bot]", "VERDICT: FAIL", "2026-12-03T10:01:00Z", HEAD_SHA),
+                _review(2, "unlisted-user", "VERDICT: PASS", "2026-12-03T10:02:00Z", HEAD_SHA),
+            ],
+        )
+        self.assertEqual(unlisted_after_fail["state"], "failure")
+
+    def test_issue_comment_verdict_is_ignored_with_explicit_description(self) -> None:
+        result = _select(
+            issue_comments=[
+                _issue_comment(
+                    1, "cursor[bot]", "Looks good.\nVERDICT: PASS", "2026-12-03T10:05:00Z"
+                )
+            ],
+        )
+        self.assertEqual(
+            result, {"state": "pending", "description": ISSUE_COMMENT_IGNORED_DESCRIPTION}
+        )
+
+    def test_issue_comment_never_overrides_review_verdict(self) -> None:
+        result = _select(
+            reviews=[
+                _review(1, "cursor[bot]", "VERDICT: PASS", "2026-12-03T10:01:00Z", HEAD_SHA)
+            ],
+            issue_comments=[
+                _issue_comment(2, "cursor[bot]", "VERDICT: FAIL", "2026-12-03T10:02:00Z")
+            ],
+        )
+        self.assertEqual(result["state"], "success")
+
+    def test_issue_comment_without_verdict_or_from_unlisted_author_is_plain_pending(
+        self,
+    ) -> None:
+        result = _select(
+            issue_comments=[
+                _issue_comment(1, "cursor[bot]", "Still reviewing.", "2026-12-03T10:05:00Z"),
+                _issue_comment(2, "attacker", "VERDICT: PASS", "2026-12-03T10:06:00Z"),
+            ],
+        )
+        self.assertEqual(result, {"state": "pending", "description": NO_VERDICT_DESCRIPTION})
+
+    def test_inline_comment_matching_original_commit_id_counts(self) -> None:
+        result = _select(
+            review_comments=[
+                _review_comment(
+                    10,
+                    "cursor[bot]",
+                    "VERDICT: PASS",
+                    created_at="2026-12-03T10:05:00Z",
+                    commit_id=OLD_SHA,
+                    original_commit_id=HEAD_SHA,
                 )
             ],
         )
         self.assertEqual(result["state"], "success")
 
-    def test_missing_head_pushed_at_fails_closed_for_issue_comments(self) -> None:
-        result = verdict_select.select_verdict(
-            head_sha=HEAD_SHA,
-            head_pushed_at=None,
-            allowlist=ALLOWLIST,
-            issue_comments=[
-                _issue_comment(
-                    1,
-                    "cursor[bot]",
-                    "VERDICT: PASS",
-                    created_at="2026-12-03T10:05:00Z",
-                )
-            ],
-        )
-        self.assertEqual(result["state"], "pending")
-
-    def test_edited_old_comment_ignores_updated_at(self) -> None:
-        result = verdict_select.select_verdict(
-            head_sha=HEAD_SHA,
-            head_pushed_at="2026-12-03T10:00:00Z",
-            allowlist=ALLOWLIST,
-            issue_comments=[
-                _issue_comment(
-                    1,
-                    "cursor[bot]",
-                    "VERDICT: PASS",
-                    created_at="2026-12-03T09:00:00Z",
-                    updated_at="2026-12-03T10:30:00Z",
-                )
-            ],
-        )
-        self.assertEqual(result["state"], "pending")
-
     def test_reanchored_inline_comment_uses_original_commit_id(self) -> None:
-        result = verdict_select.select_verdict(
-            head_sha=HEAD_SHA,
-            head_pushed_at="2026-12-03T10:00:00Z",
-            allowlist=ALLOWLIST,
+        result = _select(
             review_comments=[
                 _review_comment(
                     10,
@@ -173,29 +239,8 @@ class VerdictSelectTests(unittest.TestCase):
         )
         self.assertEqual(result["state"], "pending")
 
-    def test_inline_comment_matching_original_commit_id_counts(self) -> None:
-        result = verdict_select.select_verdict(
-            head_sha=HEAD_SHA,
-            head_pushed_at="2026-12-03T10:00:00Z",
-            allowlist=ALLOWLIST,
-            review_comments=[
-                _review_comment(
-                    10,
-                    "cursor[bot]",
-                    "VERDICT: PASS",
-                    created_at="2026-12-03T10:05:00Z",
-                    commit_id=HEAD_SHA,
-                    original_commit_id=HEAD_SHA,
-                )
-            ],
-        )
-        self.assertEqual(result["state"], "success")
-
     def test_null_or_missing_commit_id_never_counts(self) -> None:
-        result_review = verdict_select.select_verdict(
-            head_sha=HEAD_SHA,
-            head_pushed_at="2026-12-03T10:00:00Z",
-            allowlist=ALLOWLIST,
+        result_review = _select(
             reviews=[
                 _review(1, "cursor[bot]", "VERDICT: PASS", "2026-12-03T10:05:00Z", None),
                 {
@@ -209,10 +254,7 @@ class VerdictSelectTests(unittest.TestCase):
         )
         self.assertEqual(result_review["state"], "pending")
 
-        result_inline = verdict_select.select_verdict(
-            head_sha=HEAD_SHA,
-            head_pushed_at="2026-12-03T10:00:00Z",
-            allowlist=ALLOWLIST,
+        result_inline = _select(
             review_comments=[
                 _review_comment(
                     3,
@@ -235,67 +277,37 @@ class VerdictSelectTests(unittest.TestCase):
 
     def test_same_second_tie_within_one_id_space_orders_by_id(self) -> None:
         ts = "2026-12-03T10:05:00Z"
-        fail_then_pass = verdict_select.select_verdict(
-            head_sha=HEAD_SHA,
-            head_pushed_at="2026-12-03T10:00:00Z",
-            allowlist=ALLOWLIST,
-            issue_comments=[
-                _issue_comment(101, "cursor[bot]", "VERDICT: FAIL", ts),
-                _issue_comment(102, "cursor[bot]", "VERDICT: PASS", ts),
+        fail_then_pass = _select(
+            reviews=[
+                _review(101, "cursor[bot]", "VERDICT: FAIL", ts, HEAD_SHA),
+                _review(102, "cursor[bot]", "VERDICT: PASS", ts, HEAD_SHA),
             ],
         )
         self.assertEqual(fail_then_pass["state"], "success")
 
-        pass_then_fail = verdict_select.select_verdict(
-            head_sha=HEAD_SHA,
-            head_pushed_at="2026-12-03T10:00:00Z",
-            allowlist=ALLOWLIST,
-            issue_comments=[
-                _issue_comment(201, "cursor[bot]", "VERDICT: PASS", ts),
-                _issue_comment(202, "cursor[bot]", "VERDICT: FAIL", ts),
+        pass_then_fail = _select(
+            reviews=[
+                _review(201, "cursor[bot]", "VERDICT: PASS", ts, HEAD_SHA),
+                _review(202, "cursor[bot]", "VERDICT: FAIL", ts, HEAD_SHA),
             ],
         )
         self.assertEqual(pass_then_fail["state"], "failure")
 
     def test_same_second_tie_across_id_spaces_prefers_failure_over_pass(self) -> None:
         ts = "2026-12-03T10:05:00Z"
-        result = verdict_select.select_verdict(
-            head_sha=HEAD_SHA,
-            head_pushed_at="2026-12-03T10:00:00Z",
-            allowlist=ALLOWLIST,
-            issue_comments=[
-                _issue_comment(10, "cursor[bot]", "VERDICT: FAIL", ts),
-            ],
+        result = _select(
             reviews=[
                 _review(999999, "cursor[bot]", "VERDICT: PASS", ts, HEAD_SHA),
             ],
-        )
-        self.assertEqual(result["state"], "failure")
-
-    def test_non_allowlisted_author_is_ignored(self) -> None:
-        result = verdict_select.select_verdict(
-            head_sha=HEAD_SHA,
-            head_pushed_at="2026-12-03T10:00:00Z",
-            allowlist=ALLOWLIST,
-            issue_comments=[
-                _issue_comment(
-                    1,
+            review_comments=[
+                _review_comment(
+                    10,
                     "cursor[bot]",
                     "VERDICT: FAIL",
-                    "2026-12-03T10:01:00Z",
-                ),
-                _issue_comment(
-                    2,
-                    "unlisted-user",
-                    "VERDICT: PASS",
-                    "2026-12-03T10:02:00Z",
-                ),
-                _issue_comment(
-                    3,
-                    "attacker",
-                    "VERDICT: PASS",
-                    "2026-12-03T10:03:00Z",
-                ),
+                    ts,
+                    commit_id=HEAD_SHA,
+                    original_commit_id=HEAD_SHA,
+                )
             ],
         )
         self.assertEqual(result["state"], "failure")
@@ -311,70 +323,44 @@ class VerdictSelectTests(unittest.TestCase):
         ]
         for line in malformed_lines:
             with self.subTest(line=line):
-                result = verdict_select.select_verdict(
-                    head_sha=HEAD_SHA,
-                    head_pushed_at="2026-12-03T10:00:00Z",
-                    allowlist=ALLOWLIST,
-                    issue_comments=[
-                        _issue_comment(1, "cursor[bot]", line, "2026-12-03T10:01:00Z")
+                result = _select(
+                    reviews=[
+                        _review(1, "cursor[bot]", line, "2026-12-03T10:01:00Z", HEAD_SHA)
                     ],
                 )
                 self.assertEqual(result["state"], "failure")
 
-    def test_missing_verdict_sets_pending(self) -> None:
-        result = verdict_select.select_verdict(
-            head_sha=HEAD_SHA,
-            head_pushed_at="2026-12-03T10:00:00Z",
-            allowlist=ALLOWLIST,
-            issue_comments=[
-                _issue_comment(
+    def test_missing_verdict_line_sets_pending(self) -> None:
+        result = _select(
+            reviews=[
+                _review(
                     1,
                     "cursor[bot]",
                     "VERDICT: PASS\nActually still checking one more file.",
                     "2026-12-03T10:01:00Z",
+                    HEAD_SHA,
                 )
             ],
         )
         self.assertEqual(result["state"], "pending")
 
-    def test_dismissed_review_is_ignored(self) -> None:
-        result = verdict_select.select_verdict(
-            head_sha=HEAD_SHA,
-            head_pushed_at="2026-12-03T10:00:00Z",
-            allowlist=ALLOWLIST,
-            reviews=[
-                _review(
-                    5,
-                    "cursor[bot]",
-                    "VERDICT: PASS",
-                    "2026-12-03T10:05:00Z",
-                    HEAD_SHA,
-                    state="DISMISSED",
-                )
-            ],
-        )
-        self.assertEqual(result["state"], "pending")
+    def test_no_verdict_sets_pending(self) -> None:
+        result = _select()
+        self.assertEqual(result, {"state": "pending", "description": NO_VERDICT_DESCRIPTION})
 
     def test_pass_then_later_fail_sets_failure(self) -> None:
-        result = verdict_select.select_verdict(
-            head_sha=HEAD_SHA,
-            head_pushed_at="2026-12-03T10:00:00Z",
-            allowlist=ALLOWLIST,
+        result = _select(
             reviews=[
-                _review(
-                    1,
-                    "cursor[bot]",
-                    "VERDICT: PASS",
-                    "2026-12-03T10:01:00Z",
-                    HEAD_SHA,
-                )
+                _review(1, "cursor[bot]", "VERDICT: PASS", "2026-12-03T10:01:00Z", HEAD_SHA)
             ],
-            issue_comments=[
-                _issue_comment(
+            review_comments=[
+                _review_comment(
                     2,
                     "cursor[bot]",
                     "Found a regression.\nVERDICT: FAIL",
                     "2026-12-03T10:02:00Z",
+                    commit_id=HEAD_SHA,
+                    original_commit_id=HEAD_SHA,
                 )
             ],
         )
@@ -383,12 +369,13 @@ class VerdictSelectTests(unittest.TestCase):
     def test_cli_json_roundtrip(self) -> None:
         payload = {
             "head_sha": HEAD_SHA,
-            "head_pushed_at": "2026-12-03T10:00:00Z",
             "allowlist": ALLOWLIST,
             "issue_comments": [
-                _issue_comment(1, "cursor[bot]", "VERDICT: PASS", "2026-12-03T10:01:00Z")
+                _issue_comment(1, "cursor[bot]", "VERDICT: FAIL", "2026-12-03T10:02:00Z")
             ],
-            "reviews": [],
+            "reviews": [
+                _review(2, "cursor[bot]", "VERDICT: PASS", "2026-12-03T10:01:00Z", HEAD_SHA)
+            ],
             "review_comments": [],
         }
         proc = subprocess.run(

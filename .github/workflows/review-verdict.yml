@@ -1,5 +1,8 @@
 name: Review Verdict
 
+# Every trigger here runs this file from the default branch, so only default-branch
+# code can write review/verdict. Review events reach this workflow through
+# review-event-relay.yml, which GitHub runs from the PR merge ref with no permissions.
 on:
   # Reset review/verdict to pending when a PR opens, reopens, or receives new commits.
   # Safe with pull_request_target because this workflow never checks out or runs PR code.
@@ -7,10 +10,9 @@ on:
     types: [opened, reopened, synchronize]
   issue_comment:
     types: [created, edited, deleted]
-  pull_request_review:
-    types: [submitted, edited, dismissed]
-  pull_request_review_comment:
-    types: [created, edited, deleted]
+  workflow_run:
+    workflows: [Review Event Relay]
+    types: [completed]
 
 permissions:
   contents: read
@@ -19,7 +21,7 @@ permissions:
   issues: read
 
 concurrency:
-  group: review-verdict-${{ github.event.pull_request.number || github.event.issue.number }}
+  group: review-verdict-${{ github.event.pull_request.number || github.event.issue.number || github.event.workflow_run.pull_requests[0].number || github.event.workflow_run.head_sha }}
   cancel-in-progress: false
 
 env:
@@ -36,8 +38,13 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     if: >-
-      github.event_name != 'issue_comment' ||
-      github.event.issue.pull_request != null
+      github.event_name == 'pull_request_target' ||
+      (github.event_name == 'issue_comment' &&
+        github.event.issue.pull_request != null) ||
+      (github.event_name == 'workflow_run' &&
+        github.event.workflow_run.path == '.github/workflows/review-event-relay.yml' &&
+        (github.event.workflow_run.event == 'pull_request_review' ||
+          github.event.workflow_run.event == 'pull_request_review_comment'))
     steps:
       - name: Checkout default branch verdict selector
         if: github.event_name != 'pull_request_target'
@@ -87,33 +94,55 @@ jobs:
               return;
             }
 
-            if (
-              context.eventName === 'issue_comment' &&
-              !context.payload.issue?.pull_request
-            ) {
-              core.info('Ignoring issue_comment on non-PR issue.');
-              return;
-            }
-
-            let actorLogin = null;
             if (context.eventName === 'issue_comment') {
-              actorLogin = context.payload.comment?.user?.login;
-            } else if (context.eventName === 'pull_request_review') {
-              actorLogin = context.payload.review?.user?.login;
-            } else if (context.eventName === 'pull_request_review_comment') {
-              actorLogin = context.payload.comment?.user?.login;
+              const actorLogin = context.payload.comment?.user?.login;
+              if (!actorLogin || !allowlist.has(actorLogin.toLowerCase())) {
+                core.info(
+                  `Ignoring issue_comment from non-allowlisted author '${actorLogin || 'unknown'}'.`
+                );
+                return;
+              }
             }
 
-            if (!actorLogin || !allowlist.has(actorLogin.toLowerCase())) {
-              core.info(
-                `Ignoring comment/review from non-allowlisted author '${actorLogin || 'unknown'}'.`
-              );
-              return;
+            // The verdict is recomputed from the GitHub API on every event, and the
+            // selector applies the allowlist. For workflow_run, do not filter on the
+            // triggering actor (e.g. a maintainer dismissing an allowlisted review
+            // must still trigger recomputation), use only trusted payload fields
+            // (head_sha / pull_requests), and ignore relay artifacts and outputs.
+            let pullNumber = context.payload.issue?.number;
+            let expectedHeadSha = null;
+            if (context.eventName === 'workflow_run') {
+              expectedHeadSha = context.payload.workflow_run?.head_sha;
+              if (!expectedHeadSha) {
+                core.warning('Missing head SHA on workflow_run event.');
+                return;
+              }
+              const openPulls = await github.paginate(github.rest.pulls.list, {
+                owner,
+                repo,
+                state: 'open',
+                per_page: 100,
+              });
+              let matches = openPulls.filter((p) => p.head.sha === expectedHeadSha);
+              if (matches.length > 1) {
+                const payloadPrNumbers = new Set(
+                  (context.payload.workflow_run?.pull_requests || [])
+                    .map((p) => p?.number)
+                    .filter(Boolean)
+                );
+                const narrowed = matches.filter((p) => payloadPrNumbers.has(p.number));
+                if (narrowed.length === 1) {
+                  matches = narrowed;
+                }
+              }
+              if (matches.length !== 1) {
+                core.info(
+                  `Found ${matches.length} open PRs with head ${expectedHeadSha}; skipping status update.`
+                );
+                return;
+              }
+              pullNumber = matches[0].number;
             }
-
-            const pullNumber =
-              context.payload.pull_request?.number ||
-              context.payload.issue?.number;
             if (!pullNumber) {
               core.warning('Unable to determine pull request number.');
               return;
@@ -131,35 +160,14 @@ jobs:
             }
 
             const headSha = pr.head.sha;
+            if (expectedHeadSha && headSha !== expectedHeadSha) {
+              core.info(
+                `PR #${pullNumber} head moved from ${expectedHeadSha} to ${headSha}; skipping status update.`
+              );
+              return;
+            }
 
-            const [gql, issueComments, reviews, reviewComments] = await Promise.all([
-              github.graphql(
-                `query ($owner: String!, $repo: String!, $pullNumber: Int!, $sha: GitObjectID!) {
-                  repository(owner: $owner, name: $repo) {
-                    object(oid: $sha) {
-                      ... on Commit {
-                        pushedDate
-                      }
-                    }
-                    pullRequest(number: $pullNumber) {
-                      commits(last: 1) {
-                        nodes {
-                          commit {
-                            oid
-                            pushedDate
-                          }
-                        }
-                      }
-                    }
-                  }
-                }`,
-                {
-                  owner,
-                  repo,
-                  pullNumber,
-                  sha: headSha,
-                }
-              ),
+            const [issueComments, reviews, reviewComments] = await Promise.all([
               github.paginate(github.rest.issues.listComments, {
                 owner,
                 repo,
@@ -180,18 +188,8 @@ jobs:
               }),
             ]);
 
-            let headPushedAt = gql?.repository?.object?.pushedDate || null;
-            if (!headPushedAt) {
-              const lastCommit =
-                gql?.repository?.pullRequest?.commits?.nodes?.[0]?.commit;
-              if (lastCommit && lastCommit.oid === headSha && lastCommit.pushedDate) {
-                headPushedAt = lastCommit.pushedDate;
-              }
-            }
-
             const selectorInput = JSON.stringify({
               head_sha: headSha,
-              head_pushed_at: headPushedAt,
               allowlist: allowlistList,
               issue_comments: issueComments,
               reviews,
