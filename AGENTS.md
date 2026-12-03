@@ -12,6 +12,7 @@ Rules for every agent working in this repository:
 - Planning and coding: local agy, model `claude-opus-5-5-medium` (`--effort medium`); fall back to `gemini-4-neon-medium` when agy reports the Claude quota is exhausted.
 - All coding tasks follow the `/poteto-mode` workflow, but use the model above, not the one poteto recommends.
 - Review: Cursor cloud agent, Grok 4.7, maximum reasoning effort (exact model ID to be verified).
+- Review agents submit their verdict as a formal PR review on the PR head commit, never as a plain PR comment. The last line of the review body is exactly `VERDICT: PASS` or `VERDICT: FAIL`. See `docs/PROCESS.md`.
 - The coordinator only dispatches work and reports. It does not write code, review code, or plan product features.
 
 ## Work rules

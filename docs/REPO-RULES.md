@@ -4,7 +4,7 @@ This document defines the baseline CI check, the automated `review/verdict` stat
 
 ## 1. Review Verdict Format
 
-The workflow [review-verdict.yml](../.github/workflows/review-verdict.yml) evaluates PR comments (`issue_comment`), PR reviews (`pull_request_review`), and inline PR review comments (`pull_request_review_comment`) from allowlisted authors using [verdict_select.py](../.github/scripts/verdict_select.py), and sets the `review/verdict` commit status on the PR head SHA.
+The workflow [review-verdict.yml](../.github/workflows/review-verdict.yml) evaluates PR reviews (`pull_request_review`) and inline PR review comments (`pull_request_review_comment`) from allowlisted authors using [verdict_select.py](../.github/scripts/verdict_select.py), and sets the `review/verdict` commit status on the PR head SHA.
 
 - The **last non-empty line** of the latest allowlisted comment or review must match one of these exact strings (case-sensitive, no leading or trailing spaces):
   - `VERDICT: PASS` -> sets `review/verdict` to `success`
@@ -24,7 +24,7 @@ The workflow [review-verdict.yml](../.github/workflows/review-verdict.yml) evalu
 
 - When a PR is `opened`, `reopened`, or updated with new commits (`synchronize`), `review-verdict.yml` runs on `pull_request_target` (with no checkout) and immediately sets `review/verdict` to `pending` on the new PR head SHA.
 - On comment and review events (`created`, `edited`, `deleted`, `submitted`, `dismissed`), the workflow checks out only the trusted default branch to run [verdict_select.py](../.github/scripts/verdict_select.py) and uses `GITHUB_TOKEN` with minimal permissions (`contents: read`, `statuses: write`, `pull-requests: read`, `issues: read`).
-- Issue comments (`issue_comment`) count only when their `created_at` timestamp is strictly after the GitHub server-side push time (`Commit.pushedDate`) of the current head SHA; `updated_at` is ignored so editing an older comment cannot bless a newer commit.
+- Issue comments (`issue_comment`) never count as verdicts, because they carry no commit SHA that ties them to the head commit. When the only allowlisted verdict is an issue comment, `review/verdict` stays `pending` and its description says to submit the verdict as a formal PR review.
 - Before writing `success`, the workflow re-reads the PR head and skips the status write if `head.sha` has moved.
 - PR reviews (`pull_request_review`) count only when `commit_id` equals the current head SHA and the review is not `DISMISSED`.
 - Inline review comments (`pull_request_review_comment`) count only when `original_commit_id` equals the current head SHA (never the mutable diff-anchor `commit_id`). Missing or `null` commit IDs never count.
