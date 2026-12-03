@@ -132,34 +132,7 @@ jobs:
 
             const headSha = pr.head.sha;
 
-            const [gql, issueComments, reviews, reviewComments] = await Promise.all([
-              github.graphql(
-                `query ($owner: String!, $repo: String!, $pullNumber: Int!, $sha: GitObjectID!) {
-                  repository(owner: $owner, name: $repo) {
-                    object(oid: $sha) {
-                      ... on Commit {
-                        pushedDate
-                      }
-                    }
-                    pullRequest(number: $pullNumber) {
-                      commits(last: 1) {
-                        nodes {
-                          commit {
-                            oid
-                            pushedDate
-                          }
-                        }
-                      }
-                    }
-                  }
-                }`,
-                {
-                  owner,
-                  repo,
-                  pullNumber,
-                  sha: headSha,
-                }
-              ),
+            const [issueComments, reviews, reviewComments] = await Promise.all([
               github.paginate(github.rest.issues.listComments, {
                 owner,
                 repo,
@@ -180,18 +153,8 @@ jobs:
               }),
             ]);
 
-            let headPushedAt = gql?.repository?.object?.pushedDate || null;
-            if (!headPushedAt) {
-              const lastCommit =
-                gql?.repository?.pullRequest?.commits?.nodes?.[0]?.commit;
-              if (lastCommit && lastCommit.oid === headSha && lastCommit.pushedDate) {
-                headPushedAt = lastCommit.pushedDate;
-              }
-            }
-
             const selectorInput = JSON.stringify({
               head_sha: headSha,
-              head_pushed_at: headPushedAt,
               allowlist: allowlistList,
               issue_comments: issueComments,
               reviews,
