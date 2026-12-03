@@ -93,6 +93,22 @@ class VerdictSelectTests(unittest.TestCase):
             result, {"state": "success", "description": "Review verdict: PASS"}
         )
 
+    def test_trailing_blank_lines_still_use_last_non_empty_line(self) -> None:
+        result = _select(
+            reviews=[
+                _review(
+                    1,
+                    "cursor[bot]",
+                    "Reviewed.\nVERDICT: PASS\n\n   \n\t\n",
+                    "2026-12-03T10:05:00Z",
+                    HEAD_SHA,
+                )
+            ],
+        )
+        self.assertEqual(
+            result, {"state": "success", "description": "Review verdict: PASS"}
+        )
+
     def test_fail_review_on_head_sets_failure(self) -> None:
         result = _select(
             reviews=[

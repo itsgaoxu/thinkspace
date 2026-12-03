@@ -1,0 +1,21 @@
+name: Review Event Relay
+
+# GitHub runs this file from the PR merge ref, so it is untrusted. It holds no
+# permissions, checks out nothing, and uses no secrets. Its run only emits a
+# workflow_run event; review-verdict.yml handles that event from the default branch.
+on:
+  pull_request_review:
+    types: [submitted, edited, dismissed]
+  pull_request_review_comment:
+    types: [created, edited, deleted]
+
+permissions: {}
+
+jobs:
+  relay:
+    name: review-event-relay
+    runs-on: ubuntu-latest
+    timeout-minutes: 1
+    steps:
+      - name: Emit workflow_run for review-verdict.yml
+        run: echo "review-verdict.yml recomputes review/verdict from the default branch."
