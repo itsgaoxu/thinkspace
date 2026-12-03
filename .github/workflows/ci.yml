@@ -1,0 +1,78 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  ci:
+    name: ci
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Run markdown and repository sanity checks
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import re
+          import sys
+          import urllib.parse
+
+          root = Path(".").resolve()
+          md_files = sorted(
+              p for p in root.rglob("*.md")
+              if ".git" not in p.parts
+          )
+          if not md_files:
+              print("No markdown files found.", file=sys.stderr)
+              sys.exit(1)
+
+          link_re = re.compile(r"!?\[[^\]]*\]\(([^)\s]+)(?:\s+\"[^\"]*\")?\)")
+          errors = []
+
+          for md in md_files:
+              try:
+                  text = md.read_text(encoding="utf-8")
+              except UnicodeDecodeError as exc:
+                  errors.append(f"{md.relative_to(root)}: invalid UTF-8 ({exc})")
+                  continue
+
+              if not text.strip():
+                  errors.append(f"{md.relative_to(root)}: file is empty")
+                  continue
+
+              for match in link_re.finditer(text):
+                  target = match.group(1)
+                  if target.startswith(("http://", "https://", "mailto:", "#")):
+                      continue
+                  path_part = urllib.parse.unquote(target.split("#", 1)[0].split("?", 1)[0])
+                  if not path_part:
+                      continue
+                  resolved = (md.parent / path_part).resolve()
+                  if not resolved.exists():
+                      errors.append(
+                          f"{md.relative_to(root)}: broken relative link '{target}'"
+                      )
+
+          if errors:
+              for err in errors:
+                  print(f"ERROR: {err}", file=sys.stderr)
+              sys.exit(1)
+
+          print(f"Sanity check passed for {len(md_files)} markdown file(s).")
+          PY
+
+      - name: Run verdict selector unit tests
+        run: python3 -m unittest discover -s .github/scripts -p "test_*.py" -v
